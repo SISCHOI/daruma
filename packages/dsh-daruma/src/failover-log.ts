@@ -38,6 +38,18 @@ export type FailoverLogRecord =
     readonly retryExhausted?: boolean
     /** HTTP status of the failed request, when available. */
     readonly status?: number
+    /**
+     * How the switch was handed to the host. `agent.model.select` records the
+     * target for the next step (DSH >= 0.2.2); `agent/request` is the legacy
+     * in-flight request swap. Absent on lines written before this field existed.
+     */
+    readonly via?: 'agent.model.select' | 'agent/request'
+    /**
+     * Present only when the switch could not be handed to the host (the host
+     * rejected the selection, or no request config was recorded to build one).
+     * Absent means the switch was accepted.
+     */
+    readonly applied?: false
     /** Turn / step of the failed request. */
     readonly turn?: number
     readonly step?: number
