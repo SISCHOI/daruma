@@ -23,7 +23,7 @@ model selector; clicking it opens the backup-channel picker.
 
 ## What it does
 
-- **Automatic failover.** When the current model/channel trips after repeated failures (or hits a terminal error like `QUOTA` / `INVALID_CREDENTIAL` / `CONTEXT_WINDOW_EXCEEDED`), daruma switches the *next* request to another channel in your configured chain. The in-flight generation continues on the new channel — no lost sessions. The switch is recorded in the audit log below, not as a row inside the conversation: a plugin session event of an unknown type makes current harnesses refuse to load that session.
+- **Automatic failover.** When the current model/channel trips after repeated failures (or hits a terminal error like `QUOTA` / `INVALID_CREDENTIAL` / `CONTEXT_WINDOW_EXCEEDED`), daruma switches to another channel in your configured chain. On DSH 0.2.2 and newer the switch is recorded through the host's `agent.model.select()`, so the **next step/turn** runs on the new channel: the host fixes a step's model before preparation and keeps it for that step's retries, so the turn that failed ends with the provider error and the next turn continues on the fallback. On older hosts without `agent.model.select()` daruma swaps the in-flight request instead, so the same turn continues when the host honours the swap. The switch is recorded in the audit log below, not as a row inside the conversation: a plugin session event of an unknown type makes current harnesses refuse to load that session.
 - **Circuit breaker with persistent, self-healing state.** Each channel carries a health record (failures, cooldown) persisted to `~/.dsh/daruma/channel-health.json`. A tripped channel stays cooled down across restarts — and the **first successful request closes the circuit again**, so recovered channels never linger as zombie `COOLDOWN` entries.
 - **Backup channel UI.** A compact status dock next to the model selector shows overall health and your current backup. The backup panel lists candidate models per provider and lets you set/clear the backup channel manually — picked from real traffic, no synthetic speed tests. The same picker is also a **Backup channel** section in Settings, beside the other plugin sections.
 - **Durable JSONL audit log.** Every failover / give-up / boot decision is appended to `~/.dsh/daruma/failover-log.jsonl` (2 MiB rotation, best-effort). See [Auditing failovers](#auditing-failovers).
@@ -42,12 +42,25 @@ Daruma rides three of DSH's native extension points:
 ```
 request → 429 → dsh-llm-retry (backoff, same channel)
                 ↓ still failing
-          dsh-daruma: trip circuit, arm failover target   ── appended to failover-log.jsonl
-                ↓ next request
-          swapped onto backup/next channel → task continues
+          dsh-daruma: trip circuit, choose failover target ── appended to failover-log.jsonl
+                ↓
+   DSH >= 0.2.2: agent.model.select(target) → next step prepared on backup/next channel
+   older DSH:    swap request config + retry → in-flight request continues on backup/next channel
                 ↓ succeeds
           circuit closes, failure counter resets (self-heal)
 ```
+
+**Which step uses the new channel.** DSH 0.2.2+ snapshots the provider, model and
+reasoning effort at step preparation and keeps that choice for every retry of
+the step; `agent/request` listeners must preserve them. `agent.model.select()`
+only affects the next step whose preparation has not begun. A failover
+requested during a failing step therefore cannot move that step: the failing
+turn ends with the host's error, and the next turn is prepared on the backup
+channel. The selection is durable for the session, so the session stays on the
+backup until you pick another model. Older hosts (0.1.x, and 0.2.1 releases
+before `agent.model` existed) take the legacy in-flight path; if such a host
+pins the prepared selection and ignores the swap, daruma detects the repeated
+same-step failure and stops instead of retrying the broken channel in a loop.
 
 The host exposes no request-success event, so success is *inferred*: an agent whose previous model request never tripped `agent/request-error` is considered healthy at its next step boundary or turn close.
 
@@ -101,11 +114,11 @@ Every decision lands as one JSON line in `~/.dsh/daruma/failover-log.jsonl` — 
 
 ```jsonl
 {"kind":"boot","t":1788860215489,"pid":38660,"channels":["mt::glm-5.3","mt::deepseek-v4-flash","mt-cc::claude-3-5-haiku-latest"],"failureBudget":3,"cooldownMs":30000,"giveUpBudget":8}
-{"kind":"failover","t":1788850743199,"agentId":"session-2c50…","from":"mt::glm-5.3","to":"mt::deepseek-v4-flash","reason":"RATE_LIMIT","turn":1,"step":1,"failoverCount":1,"giveUpBudget":8}
+{"kind":"failover","t":1788850743199,"agentId":"session-2c50…","from":"mt::glm-5.3","to":"mt::deepseek-v4-flash","reason":"RATE_LIMIT","via":"agent.model.select","turn":1,"step":1,"failoverCount":1,"giveUpBudget":8}
 {"kind":"give-up","t":1788850876140,"agentId":"session-295a…","from":"mt::deepseek-v4-flash","reason":"no-routable-fallback","turn":1,"step":1,"failoverCount":1,"giveUpBudget":8}
 ```
 
-Fields: `from`/`to` are channel ids, `reason` is the failure code (`RATE_LIMIT`, `QUOTA`, …) or give-up reason (`give-up-budget-exhausted` / `no-routable-fallback`), `failoverCount`/`giveUpBudget` show the budget state at the decision, `turn`/`step` locate it in the session. The log rotates at 2 MiB to a single `.1` generation; write failures are swallowed (a lost line never breaks recovery).
+Fields: `from`/`to` are channel ids, `reason` is the failure code (`RATE_LIMIT`, `QUOTA`, …) or give-up reason (`give-up-budget-exhausted` / `no-routable-fallback`), `via` says how the switch was handed to the host (`agent.model.select` on 0.2.2+, `agent/request` on legacy hosts; absent on older lines), `applied: false` marks a decision the host could not accept (for example `agent.model.select()` rejected the target), `failoverCount`/`giveUpBudget` show the budget state at the decision, `turn`/`step` locate it in the session. The log rotates at 2 MiB to a single `.1` generation; write failures are swallowed (a lost line never breaks recovery).
 
 ## Packages
 
@@ -118,8 +131,8 @@ Fields: `from`/`to` are channel ids, `reason` is the failure code (`RATE_LIMIT`,
 
 - On npm: [`dsh-daruma`](https://www.npmjs.com/package/dsh-daruma) / [`daruma-core`](https://www.npmjs.com/package/daruma-core) (latest: `dsh-daruma` 0.1.11, `daruma-core` 0.1.7)
 - Cross-platform: Windows, Linux and macOS — CI runs typecheck, lint, unit tests, build and the BOM guard on all three, and the failover end-to-end check on Linux and macOS; additionally verified locally inside WSL 2 (Ubuntu 24.04)
-- Unit tests: `daruma-core` 46 + `dsh-daruma` 111, all green
-- End-to-end failover verified: mock `429` on primary → automatic switch → task completes; give-up and self-heal rounds verified live (see [`docs/e2e-test.md`](./docs/e2e-test.md)) — reproducible anywhere with `pnpm run e2e:failover`
+- Unit tests: `daruma-core` 46 + `dsh-daruma` 117, all green
+- End-to-end failover verified on the legacy in-flight host lines: mock `429` on primary → automatic switch → task completes; give-up and self-heal rounds verified live (see [`docs/e2e-test.md`](./docs/e2e-test.md)) — reproducible anywhere with `pnpm run e2e:failover`. On DSH 0.2.2+ the failing turn ends and the next turn runs on the backup (see *Which step uses the new channel*); the unit suite covers that ordering against the host's step-preparation guard.
 - Battle-tested in production on the author's DSH web instance: survived a real rate-limit storm on the primary (15 consecutive failures, multiple trips) and self-healed back to `HEALTHY` on the first successful request afterwards
 
 ## Development
@@ -173,6 +186,8 @@ pnpm run e2e:failover
 | `0.1.5-alpha.1` … `0.1.5-rc.2` | works | **blocked upstream** — `connection.rpc.handle()` throws `cannot get property "webServer" without inject` on those hosts for every third-party plugin; daruma logs it loudly and keeps failing over |
 | `0.2.0-rc.2`, `0.2.1-alpha.2` | works (backup channel included) | works over the `/api/dsh-daruma` fallback (RPC probed; browser rendering not yet checked) |
 | **`0.2.1-rc.2`** | **verified** — chain failover 7/7, user-selected backup 7/7 | backup-management RPC 12/12 over `/api/dsh-daruma`; browser rendering not yet checked |
+| `0.2.1` releases after `alpha.2` (pre-`agent.model`) | legacy in-flight path only. The host can pin the prepared selection over an `agent/request` swap; daruma then detects the repeated same-step failure and stops with a warning. Upgrade to 0.2.2+ for reliable failover. | as above |
+| `0.2.2` host line (`agent.model.select()` present) | failover recorded via `agent.model.select()`; the next turn runs on the target. Unit-tested against the host's step-preparation guard. The failing turn ends with the provider error (see *Which step uses the new channel*). | not verified in this change |
 
 **DSH 0.2.1 support:** tested with `dsh-daruma` 0.1.9 on `0.2.1-rc.2` (2026-10-20). The stable `0.2.1` release was not available at verification time. Inline failover/give-up chat notices still use the older conversation-event registry entry point and may be missing on this host; this UI limitation does not affect the verified failover engine or backup-management RPC. See the [0.2.1 verification report](./docs/aegis/evidence/2026-10-20-dsh-0.2.1-rc.2-compat.md).
 
@@ -307,7 +322,7 @@ dsh plugin --profile web add dsh-daruma
 
 - npm 在架：[`dsh-daruma`](https://www.npmjs.com/package/dsh-daruma) / [`daruma-core`](https://www.npmjs.com/package/daruma-core)（latest：`dsh-daruma` 0.1.11、`daruma-core` 0.1.7）
 - 跨平台：Windows / Linux / macOS —— CI 在三个系统上都跑 typecheck、lint、单测、构建与 BOM 守卫，故障转移 e2e 在 Linux 与 macOS 上实跑；另外在本机 WSL 2（Ubuntu 24.04）里全流程实跑通过
-- 单元测试（`daruma-core` 46 + `dsh-daruma` 111），全绿
+- 单元测试（`daruma-core` 46 + `dsh-daruma` 117），全绿
 - 端到端故障转移已验证：mock 主渠道 `429` → 自动切换 → 任务完成；give-up 与自愈回路均实测过（见 [`docs/e2e-test.md`](./docs/e2e-test.md)）——现在任何系统上一条 `pnpm run e2e:failover` 即可复现
 - 在作者的 DSH web 实例生产实战：扛过一次主渠道真实限流风暴（15 连败、多次跳闸），事后第一个成功请求即自愈回 `HEALTHY`
 

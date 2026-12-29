@@ -1,12 +1,21 @@
 /**
  * dsh-daruma — Daruma resilience plugin for DeepSeek Harness.
  *
- * Mounts the recovery engine on the agent loop's two model-request extension
+ * Mounts the recovery engine on the agent loop's model-request extension
  * points:
  *
- * - `agent/request-error`: observe failures; when a channel trips, arm a
- *   failover target and own recovery by returning `{ kind: 'retry' }`.
- * - `agent/request`: swap the request config onto the armed target.
+ * - `agent/request-error`: observe failures and decide the failover target.
+ * - DSH >= 0.2.2: hand that target to the host with `agent.model.select()`,
+ *   which the loop applies at the next step preparation. The loop fixes a
+ *   step's selection before `agent/pre-step` and rejects provider/model changes
+ *   in `agent/request`, and it retains that selection across retries, so a
+ *   failover cannot move the turn that is already failing; the next turn runs
+ *   on the target. The failure is left to the host (no retry is requested).
+ * - Older hosts without `agent.model`: arm the target, swap the request config
+ *   in `agent/request`, and own recovery by returning `{ kind: 'retry' }`.
+ *   If such a host ignores the swap and pins the prepared selection (0.2.1
+ *   releases that snapshot it), the repeated same-step failure is detected and
+ *   not retried again, so the plugin cannot spin on the broken channel.
  *
  * It is intentionally downstream of the in-box `dsh-llm-retry`: that plugin
  * owns same-channel retry and delegates here (via `next()`) when it gives up,
@@ -43,6 +52,7 @@ import { mountStatus } from './status.ts'
 import { mountRpc } from './rpc.ts'
 import { modelId, type Channel, type ChannelId } from 'daruma-core'
 import { mountWithWebTransport } from './host-mount.ts'
+import { modelSelectorOf, selectionOf } from './model-selection.ts'
 
 export const name = 'dsh-daruma'
 export const inject = ['agents', 'settings', 'llm'] as const
@@ -107,7 +117,24 @@ export function apply(ctx: Context, rawConfig: PluginConfig = {}): void {
   // Per-agent channel currently in use (tracked from the last request).
   const currentChannel = new Map<string, ChannelId>()
   // Per-agent failover target armed on the previous failed request.
+  // Legacy request-swap path only (hosts without `agent.model.select`).
   const pending = new Map<string, Channel>()
+  // Per-agent config of the latest request. Needed on hosts with
+  // `agent.model.select`: `agent/request-error` carries the provider but not
+  // the model or reasoning effort, and a selection must be complete.
+  const lastConfig = new Map<string, LlmCallConfig>()
+  // Per-agent config `next()` yielded for the latest request, before any
+  // legacy swap. A failure whose provider matches this but not the swapped
+  // config means the host overrode the swap and dispatched the prepared one.
+  const lastSeedConfig = new Map<string, LlmCallConfig>()
+  // Per-agent failover already handed to the host's model selector. A repeat
+  // failure of the same turn/step on the same channel means another retry
+  // owner re-dispatched the fixed selection; there is nothing new to switch.
+  const selectionFailovers = new Map<string, { turn: number; step: number; from: ChannelId }>()
+  // Per-agent legacy swap already armed for a failed turn/step. A repeat on
+  // the same channel means the host ignored the swap and kept the prepared
+  // selection; requesting another retry would loop on the broken channel.
+  const legacyFailovers = new Map<string, { turn: number; step: number; from: ChannelId }>()
   // Agents whose latest request-attempt failed and has not been followed by a
   // fresh request yet. `agent/pre-step` infers "the last request succeeded"
   // only when the agent is absent here (see onSuccess wiring below).
@@ -124,10 +151,16 @@ export function apply(ctx: Context, rawConfig: PluginConfig = {}): void {
     // A new request attempt supersedes any recorded failure attribution.
     failedSinceRequest.delete(payload.agent.id)
     const current: LlmCallConfig = await next()
+    lastSeedConfig.set(payload.agent.id, current)
+    lastConfig.set(payload.agent.id, current)
     const armed = pending.get(payload.agent.id)
-    if (armed) {
+    // On hosts with `agent.model.select`, failover goes through the selection
+    // and the loop keeps this request's config as prepared. A leftover arm is
+    // stale: swapping here would be rejected after step preparation.
+    if (armed !== undefined && modelSelectorOf(payload.agent) === undefined) {
       pending.delete(payload.agent.id)
       const { config: swapped, effort } = await toFailoverConfig(current, armed, ctx.llm)
+      lastConfig.set(payload.agent.id, swapped)
       currentChannel.set(payload.agent.id, channelIdOfConfig(swapped))
       ctx.logger.warn(
         `dsh-daruma: switching ${current.provider}/${current.model} -> ${swapped.provider}/${swapped.model}`,
@@ -135,13 +168,51 @@ export function apply(ctx: Context, rawConfig: PluginConfig = {}): void {
       logEffortDisposition(ctx, armed, effort)
       return swapped
     }
+    if (armed !== undefined) pending.delete(payload.agent.id)
     currentChannel.set(payload.agent.id, channelIdOfConfig(current))
     return current
   })
 
   ctx.on('agent/request-error', async (payload, next): Promise<RequestErrorAction> => {
     failedSinceRequest.add(payload.agent.id)
-    const channel = currentChannel.get(payload.agent.id) ?? channelIdOf(payload.provider, '')
+    let channel = currentChannel.get(payload.agent.id) ?? channelIdOf(payload.provider, '')
+    const seed = lastSeedConfig.get(payload.agent.id)
+    const returned = lastConfig.get(payload.agent.id)
+    if (
+      seed !== undefined
+      && returned !== undefined
+      && seed.provider !== returned.provider
+      && payload.provider === seed.provider
+    ) {
+      // The failure names the provider of the config `next()` yielded, not the
+      // legacy swap we returned: the host overrode the swap and dispatched the
+      // prepared selection. Attribute the failure to that channel.
+      channel = channelIdOfConfig(seed)
+    }
+    const selector = modelSelectorOf(payload.agent)
+
+    // The same turn/step failing again on the channel we just tried to leave
+    // means the host kept the selection fixed at step preparation. Neither
+    // generation lets a plugin change that selection for the current retries:
+    // 0.2.2+ only offers `agent.model.select()` for the next step, and older
+    // hosts may override an `agent/request` swap. Delegate to the host instead
+    // of returning a retry that would dispatch the same failed channel again.
+    const previous = selector !== undefined
+      ? selectionFailovers.get(payload.agent.id)
+      : legacyFailovers.get(payload.agent.id)
+    if (
+      previous !== undefined
+      && previous.turn === payload.turn
+      && previous.step === payload.step
+      && previous.from === channel
+    ) {
+      ctx.logger.warn(
+        `dsh-daruma: ${channel} failed again in the same turn/step after failover was requested; `
+        + `the host kept the prepared model agent=${payload.agent.id} turn=${payload.turn} step=${payload.step}`,
+      )
+      return next()
+    }
+
     // Reaching this listener already means the in-box retry declined the code;
     // for a code its own policy calls retryable, that is a spent budget rather
     // than a single attempt.
@@ -154,16 +225,51 @@ export function apply(ctx: Context, rawConfig: PluginConfig = {}): void {
     const plan = engine.onFailure(signal, backupChannel(), payload.agent.id)
 
     if (plan.verdict.kind === 'FAILOVER') {
-      pending.set(payload.agent.id, plan.verdict.target)
+      const target = plan.verdict.target
+      const via = selector !== undefined ? 'agent.model.select' as const : 'agent/request' as const
+      let applied = false
+      if (selector !== undefined) {
+        const failed = lastConfig.get(payload.agent.id)
+        if (failed !== undefined) {
+          const { config: routed, effort } = await toFailoverConfig(failed, target, ctx.llm)
+          try {
+            selector.select(selectionOf(routed))
+            applied = true
+            selectionFailovers.set(payload.agent.id, {
+              turn: payload.turn,
+              step: payload.step,
+              from: channel,
+            })
+            pending.delete(payload.agent.id)
+            logEffortDisposition(ctx, target, effort)
+          } catch (error) {
+            ctx.logger.error(
+              `dsh-daruma: agent.model.select() rejected ${target.id}: ${String(error)}; `
+              + 'leaving the failure to the host',
+            )
+          }
+        } else {
+          ctx.logger.error(
+            `dsh-daruma: no request config recorded for agent=${payload.agent.id}; `
+            + `cannot build a model selection for ${target.id}`,
+          )
+        }
+      } else {
+        applied = true
+        legacyFailovers.set(payload.agent.id, { turn: payload.turn, step: payload.step, from: channel })
+        pending.set(payload.agent.id, target)
+      }
       const at = Date.now()
       failoverLog.append({
         kind: 'failover',
         t: at,
         agentId: payload.agent.id,
         from: channel,
-        to: plan.verdict.target.id,
+        to: target.id,
         reason: signal.code,
         status: payload.failure.status,
+        via,
+        ...(applied ? {} : { applied: false as const }),
         // Audit trail for *why now*: an escalated switch is not a counted one.
         ...(signal.retryExhausted === true ? { retryExhausted: true } : {}),
         turn: payload.turn,
@@ -172,8 +278,13 @@ export function apply(ctx: Context, rawConfig: PluginConfig = {}): void {
         giveUpBudget: engine.giveUpBudget,
       })
       ctx.logger.warn(
-        `dsh-daruma: failover ${channel} -> ${plan.verdict.target.id} (${signal.code}) agent=${payload.agent.id} turn=${payload.turn} step=${payload.step}`,
+        `dsh-daruma: failover ${channel} -> ${target.id} (${signal.code}) via ${via} `
+        + `agent=${payload.agent.id} turn=${payload.turn} step=${payload.step}`
+        + (selector !== undefined ? ' (host applies the selection at the next step preparation)' : ''),
       )
+      // With a host-owned selection there is no safe in-step retry: the loop
+      // would re-dispatch the failed channel. The next step uses the target.
+      if (!applied || selector !== undefined) return next()
       return { kind: 'retry' }
     }
 
@@ -237,6 +348,10 @@ export function apply(ctx: Context, rawConfig: PluginConfig = {}): void {
   ctx.on('agent/disposed', ({ agent }) => {
     currentChannel.delete(agent.id)
     pending.delete(agent.id)
+    lastConfig.delete(agent.id)
+    lastSeedConfig.delete(agent.id)
+    selectionFailovers.delete(agent.id)
+    legacyFailovers.delete(agent.id)
     failedSinceRequest.delete(agent.id)
     engine.clearScope(agent.id)
   })

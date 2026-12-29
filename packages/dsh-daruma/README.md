@@ -13,11 +13,12 @@ daruma. daruma then:
 1. records the failure against the current channel's circuit-breaker state;
 2. when the channel trips (`failureBudget` consecutive failures, or a terminal
    code like `QUOTA` / `INVALID_CREDENTIAL` / `CONTEXT_WINDOW_EXCEEDED`), it
-   arms the next routable channel (the user-chosen backup first, then the
-   configured chain) and returns `{ kind: 'retry' }`;
-3. on the retry turn, the `agent/request` waterfall swaps the request config
-   onto the armed channel — dropping the caller's `reasoningEffort` when that
-   target does not advertise the level (see below);
+   chooses the next routable channel (the user-chosen backup first, then the
+   configured chain);
+3. on hosts with `agent.model.select()` (DSH 0.2.2), records the target for the
+   next prepared step and lets the failing turn finish with the provider error.
+   On older hosts it arms an `agent/request` swap and requests an in-flight
+   retry. Both paths drop an unsupported `reasoningEffort` (see below);
 4. appends one JSON line per decision to the audit log (see below).
 
 **A failover target has to accept the request.** Two different refusals hide
@@ -29,12 +30,13 @@ request before any provider I/O; that refusal is raised outside
 `agent/request-error`, so a swapped request carrying an effort the target
 cannot take kills the turn without ever reaching the provider — the failover
 channel never dispatches, and the channel that is actually broken keeps looking
-healthy. daruma therefore reads the target's model metadata on every swap: a
+healthy. daruma therefore reads the target's model metadata on every switch: a
 supported effort is kept, an unsupported (or unresolvable) one is dropped so
 the target can use its own default, and the drop is logged —
 `dsh-daruma: mt::glm-5.3 does not accept reasoning effort "high" …`. Every
 other field (`maxTokens`, temperature, stop sequences) is passed through
-untouched.
+untouched by the legacy request swap; on the host-selection path the host
+prepares the next request as usual.
 
 *A request-level refusal* is the provider answering `400 INVALID_REQUEST`
 because of what the conversation contains. The observed case: DeepSeek's
